@@ -1,91 +1,71 @@
 import { createWorkflow, createStep } from "@mastra/core/workflows";
 import { z } from "zod";
 import * as cheerio from "cheerio";
-import { GoogleGenAI } from "@google/genai";
-
-const ai = new GoogleGenAI({
-  apiKey: process.env.GOOGLE_GENERATIVE_AI_API_KEY,
-});
-
-async function generateWithFallback(prompt: string, jsonMode = false): Promise<string> {
-  const candidateModels: string[] = [];
-  try {
-    const pager = await ai.models.list();
-    for await (const m of pager) {
-      const name = (m.name || "").replace("models/", "");
-      if (
-        name.includes("gemini") &&
-        !name.includes("embedding") &&
-        !name.includes("image") &&
-        !name.includes("tts") &&
-        !name.includes("veo")
-      ) {
-        candidateModels.push(name);
-      }
-    }
-  } catch {
-    // Fallback if listing fails
-  }
-
-  candidateModels.sort((a, b) => {
-    const score = (s: string) => (s.includes("flash") ? 0 : s.includes("pro") ? 1 : 2);
-    return score(a) - score(b);
-  });
-
-  const modelsToTry = candidateModels.length > 0 ? candidateModels : ["gemini-3.8-flash"];
-
-  let lastError: unknown;
-  for (const model of modelsToTry) {
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const res = await ai.models.generateContent({
-          model,
-          contents: prompt,
-          config: jsonMode ? { responseMimeType: "application/json" } : undefined,
-        });
-        if (res.text) return res.text.trim();
-      } catch (err: any) {
-        lastError = err;
-        await new Promise((r) => setTimeout(r, 1500));
-      }
-    }
-  }
-  throw lastError;
-}
 
 const triageInputSchema = z.object({
-  storeName: z.string(),
+  ticketId: z.string().min(1),
+  storeName: z.string().min(1).max(120),
   policyUrl: z.string().url(),
-  customerEmail: z.string(),
-  manualPolicyText: z.string().optional(),
+  customerEmail: z.string().min(1).max(5000),
+  manualPolicyText: z.string().max(20000).optional(),
+  allowGoodwillDiscount: z.boolean().default(false),
 });
+
+const analysisSchema = z.object({
+  decision: z.enum(["ELIGIBLE", "INELIGIBLE", "NEEDS_HUMAN_REVIEW"]),
+  reason: z.string(),
+  confidence: z.number().min(0).max(1),
+});
+
+const workflowOutputSchema = z.object({
+  ticketId: z.string(),
+  decision: z.enum(["ELIGIBLE", "INELIGIBLE"]),
+  reason: z.string(),
+  reviewedBy: z.string(),
+  draftReply: z.string(),
+});
+
+function assertSafePublicUrl(rawUrl: string): void {
+  const parsed = new URL(rawUrl);
+  if (!["http:", "https:"].includes(parsed.protocol)) {
+    throw new Error("Only HTTP/HTTPS policy URLs are allowed.");
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (
+    host === "localhost" ||
+    host.endsWith(".local") ||
+    host.startsWith("127.") ||
+    host.startsWith("10.") ||
+    host.startsWith("192.168.") ||
+    host.startsWith("169.254.") ||
+    /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
+  ) {
+    throw new Error("Private or internal network URLs are blocked.");
+  }
+}
 
 const fetchPolicyStep = createStep({
   id: "fetch-policy",
   inputSchema: triageInputSchema,
-  outputSchema: z.object({
-    storeName: z.string(),
-    customerEmail: z.string(),
+  outputSchema: triageInputSchema.extend({
     policyText: z.string(),
   }),
   execute: async ({ inputData }) => {
     if (inputData.manualPolicyText && inputData.manualPolicyText.trim().length > 20) {
       return {
-        storeName: inputData.storeName,
-        customerEmail: inputData.customerEmail,
-        policyText: inputData.manualPolicyText.trim().slice(0, 6000),
+        ...inputData,
+        policyText: inputData.manualPolicyText.trim().slice(0, 12000),
       };
     }
 
+    assertSafePublicUrl(inputData.policyUrl);
     let cleanText = "";
 
-    // Attempt 1: Direct HTML fetch + Cheerio
     try {
       const response = await fetch(inputData.policyUrl, {
-        signal: AbortSignal.timeout(12000),
+        signal: AbortSignal.timeout(10000),
         headers: {
-          "User-Agent":
-            "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
+          "User-Agent": "Mozilla/5.0 (compatible; ReturnTriageBot/1.0)",
           Accept: "text/html,application/xhtml+xml",
         },
       });
@@ -97,40 +77,41 @@ const fetchPolicyStep = createStep({
         const mainText = $("main").text().trim();
         const bodyText = $("body").text().trim();
         const rawText = mainText.length > 200 ? mainText : bodyText;
-        cleanText = rawText.replace(/\s+/g, " ").trim().slice(0, 6000);
+        cleanText = rawText.replace(/\s+/g, " ").trim().slice(0, 12000);
       }
     } catch {
-      // Fall through to reader proxy
+      // Fall through to Jina Reader
     }
 
-    // Attempt 2: Jina Reader Proxy fallback
     if (cleanText.length < 150) {
       try {
         const readerRes = await fetch(`https://jina.ai{inputData.policyUrl}`, {
-          signal: AbortSignal.timeout(20000),
+          signal: AbortSignal.timeout(18000),
           headers: {
             Accept: "text/plain",
+            ...(process.env.JINA_API_KEY
+              ? { Authorization: `Bearer ${process.env.JINA_API_KEY}` }
+              : {}),
             "X-Remove-Selector": "nav, footer, header, .sidebar, #ads",
           },
         });
         if (readerRes.ok) {
           const markdown = await readerRes.text();
-          cleanText = markdown.replace(/\s+/g, " ").trim().slice(0, 6000);
+          cleanText = markdown.replace(/\s+/g, " ").trim().slice(0, 12000);
         }
       } catch {
-        // Fall through to clear error message
+        // Fall through
       }
     }
 
-    if (!cleanText) {
+    if (cleanText.length < 100) {
       throw new Error(
-        `Could not auto-scrape ${inputData.policyUrl} (site blocks bots). Copy-paste their return policy text into the optional manualPolicyText field to run immediately.`
+        `Could not auto-scrape ${inputData.policyUrl}. Supply manualPolicyText or pre-index the store policy.`
       );
     }
 
     return {
-      storeName: inputData.storeName,
-      customerEmail: inputData.customerEmail,
+      ...inputData,
       policyText: cleanText,
     };
   },
@@ -138,95 +119,271 @@ const fetchPolicyStep = createStep({
 
 const analyzePolicyStep = createStep({
   id: "analyze-policy",
-  inputSchema: z.object({
-    storeName: z.string(),
-    customerEmail: z.string(),
+  inputSchema: triageInputSchema.extend({
     policyText: z.string(),
   }),
-  outputSchema: z.object({
-    decision: z.enum(["ELIGIBLE", "INELIGIBLE", "NEEDS_HUMAN_REVIEW"]),
-    reason: z.string(),
-    customerEmail: z.string(),
-    storeName: z.string(),
+  outputSchema: triageInputSchema.extend({
+    analysis: analysisSchema,
   }),
-  execute: async ({ inputData }) => {
-    const prompt = `You are an e-commerce compliance specialist for ${inputData.storeName}.
-Compare the customer's email against the Store Return Policy below.
-Respond ONLY with valid JSON matching this schema:
-{"decision": "ELIGIBLE" | "INELIGIBLE" | "NEEDS_HUMAN_REVIEW", "reason": "1-2 sentences citing the exact policy window, condition, or fee rules"}
+  execute: async ({ inputData, mastra }) => {
+    const analyst = mastra.getAgent("policyAnalystAgent");
+    const prompt = `Store Name: ${inputData.storeName}
 
-Store Return Policy:
+<store_policy>
 ${inputData.policyText}
+</store_policy>
 
-Customer Email:
-${inputData.customerEmail}`;
+<customer_email>
+${inputData.customerEmail}
+</customer_email>`;
 
-    const rawJson = await generateWithFallback(prompt, true);
-    const parsed = z
-      .object({
-        decision: z.enum(["ELIGIBLE", "INELIGIBLE", "NEEDS_HUMAN_REVIEW"]),
-        reason: z.string(),
-      })
-      .parse(JSON.parse(rawJson));
+    try {
+      const response = await analyst.generate(prompt, {
+        structuredOutput: {
+          schema: analysisSchema,
+        },
+      });
 
-    return {
-      decision: parsed.decision,
-      reason: parsed.reason,
-      customerEmail: inputData.customerEmail,
+      if (!response.object) {
+        throw new Error(`Empty structured output for ticket ${inputData.ticketId}`);
+      }
+
+      const analysis =
+        response.object.confidence < 0.75
+          ? { ...response.object, decision: "NEEDS_HUMAN_REVIEW" as const }
+          : response.object;
+
+      return {
+        ...inputData,
+        analysis,
+      };
+    } catch (err: any) {
+      if (err?.name === "TripWire" || String(err?.message).includes("Tripwire")) {
+        return {
+          ...inputData,
+          analysis: {
+            decision: "NEEDS_HUMAN_REVIEW" as const,
+            reason: "Flagged by automated security guardrail for manual review.",
+            confidence: 0,
+          },
+        };
+      }
+      throw err;
+    }
+  },
+});
+
+const humanReviewGateStep = createStep({
+  id: "human-review-gate",
+  inputSchema: triageInputSchema.extend({
+    analysis: analysisSchema,
+  }),
+  suspendSchema: z.object({
+    ticketId: z.string(),
+    storeName: z.string(),
+    proposedReason: z.string(),
+    confidence: z.number(),
+  }),
+  resumeSchema: z.object({
+    reviewerId: z.string(),
+    finalDecision: z.enum(["ELIGIBLE", "INELIGIBLE"]),
+    reviewerNote: z.string().optional(),
+  }),
+  outputSchema: triageInputSchema.extend({
+    finalDecision: z.enum(["ELIGIBLE", "INELIGIBLE"]),
+    finalReason: z.string(),
+    reviewedBy: z.string(),
+  }),
+  execute: async ({ inputData, resumeData, suspend }) => {
+    if (inputData.analysis.decision !== "NEEDS_HUMAN_REVIEW") {
+      return {
+        ...inputData,
+        finalDecision: inputData.analysis.decision,
+        finalReason: inputData.analysis.reason,
+        reviewedBy: "automated-compliance-agent",
+      };
+    }
+
+    if (resumeData) {
+      const noteSuffix = resumeData.reviewerNote ? ` (${resumeData.reviewerNote})` : "";
+      return {
+        ...inputData,
+        finalDecision: resumeData.finalDecision,
+        finalReason: `${inputData.analysis.reason}${noteSuffix}`,
+        reviewedBy: resumeData.reviewerId,
+      };
+    }
+
+    return await suspend({
+      ticketId: inputData.ticketId,
       storeName: inputData.storeName,
-    };
+      proposedReason: inputData.analysis.reason,
+      confidence: inputData.analysis.confidence,
+    });
   },
 });
 
 const draftReplyStep = createStep({
   id: "draft-reply",
-  inputSchema: z.object({
-    decision: z.enum(["ELIGIBLE", "INELIGIBLE", "NEEDS_HUMAN_REVIEW"]),
-    reason: z.string(),
-    customerEmail: z.string(),
-    storeName: z.string(),
+  inputSchema: triageInputSchema.extend({
+    finalDecision: z.enum(["ELIGIBLE", "INELIGIBLE"]),
+    finalReason: z.string(),
+    reviewedBy: z.string(),
   }),
-  outputSchema: z.object({
-    decision: z.enum(["ELIGIBLE", "INELIGIBLE", "NEEDS_HUMAN_REVIEW"]),
-    reason: z.string(),
-    draftReply: z.string(),
-  }),
-  execute: async ({ inputData }) => {
-    const prompt = `You are a helpful customer support representative for ${inputData.storeName}.
-Write a polite, clear email reply (under 110 words) to the customer based on the triage decision below.
+  outputSchema: workflowOutputSchema,
+  execute: async ({ inputData, mastra }) => {
+    const responder = mastra.getAgent("brandResponderAgent");
+    const prompt = `Store Name: ${inputData.storeName}
+Final Decision: ${inputData.finalDecision}
+Policy Reasoning: ${inputData.finalReason}
+allowGoodwillDiscount: ${inputData.allowGoodwillDiscount}
 
-Decision: ${inputData.decision}
-Policy Reasoning: ${inputData.reason}
-
-Customer Email:
+<customer_email>
 ${inputData.customerEmail}
+</customer_email>`;
 
-Guidelines:
-- If ELIGIBLE: Confirm eligibility and outline standard next steps to complete the return.
-- If INELIGIBLE: Empathetically explain why the item cannot be returned per store policy.
-- If NEEDS_HUMAN_REVIEW: Let the customer know a specialist is reviewing their request and ask for any missing details if applicable.
-- Return ONLY the email reply text (no subject line or commentary).`;
+    const response = await responder.generate(prompt);
 
-    const draftReply = await generateWithFallback(prompt, false);
+    if (!response.text) {
+      throw new Error(`Failed to generate customer reply for ticket ${inputData.ticketId}`);
+    }
 
     return {
-      decision: inputData.decision,
-      reason: inputData.reason,
-      draftReply,
-    };
-  },
+      ticketId: inputData.ticketId,
+      decision: inputData.finalDecision,
+      reason: inputData.finalReason,
+      reviewedBy: inputData.reviewedBy,
+draftReply: response.text.trim(),
+};
+},
 });
-
 export const returnTriageWorkflow = createWorkflow({
-  id: "return-triage-workflow",
-  inputSchema: triageInputSchema,
-  outputSchema: z.object({
-    decision: z.enum(["ELIGIBLE", "INELIGIBLE", "NEEDS_HUMAN_REVIEW"]),
-    reason: z.string(),
-    draftReply: z.string(),
-  }),
+id: "return-triage-workflow",
+inputSchema: triageInputSchema,
+outputSchema: workflowOutputSchema,
 })
-  .then(fetchPolicyStep)
-  .then(analyzePolicyStep)
-  .then(draftReplyStep)
-  .commit();
+.then(fetchPolicyStep)
+.then(analyzePolicyStep)
+.then(humanReviewGateStep)
+.then(draftReplyStep)
+.commit();
+EOFcat << 'EOF' > src/mastra/index.ts
+import crypto from "node:crypto";
+import { Mastra } from "@mastra/core/mastra";
+import { registerApiRoute } from "@mastra/core/server";
+import { PinoLogger } from "@mastra/loggers";
+import { Observability, DefaultExporter } from "@mastra/observability";
+import { PostgresStore } from "@mastra/pg";
+import { policyAnalystAgent, brandResponderAgent } from "./agents/ecommerce-agents";
+import { returnTriageWorkflow } from "./workflows/return-triage-workflow";function verifyHmacBase64(rawBody: string, secret: string, signatureHeader?: string): boolean {
+if (!signatureHeader || !secret) return false;
+const digest = crypto.createHmac("sha256", secret).update(rawBody, "utf8").digest("base64");
+const a = Buffer.from(digest);
+const b = Buffer.from(signatureHeader);
+return a.length === b.length && crypto.timingSafeEqual(a, b);
+}const shopifyWebhookRoute = registerApiRoute("/webhooks/shopify", {
+method: "POST",
+handler: async (c) => {
+const rawBody = await c.req.text();
+const hmac = c.req.header("x-shopify-hmac-sha256");
+const eventId = c.req.header("x-shopify-event-id") || crypto.randomUUID();
+if (!verifyHmacBase64(rawBody, process.env.SHOPIFY_WEBHOOK_SECRET || "", hmac)) {
+return c.json({ error: "Invalid Shopify HMAC signature" }, 401);
+}const payload = JSON.parse(rawBody);
+const mastra = c.get("mastra");
+void (async () => {
+try {
+const workflow = mastra.getWorkflow("returnTriageWorkflow");
+const run = await workflow.createRun();
+const result = await run.start({
+inputData: {
+ticketId: shopify-${payload.id},
+storeName: payload.shop_domain || process.env.DEFAULT_STORE_NAME || "Store",
+policyUrl: process.env.STORE_POLICY_URL!,
+customerEmail: payload.note || payload.customer_note || "Customer requested return via portal.",
+},
+});if (result.status === "suspended") {
+mastra.getLogger().info(Workflow suspended for HITL: runId=${run.runId});
+}
+} catch (err) {
+mastra.getLogger().error("Shopify triage execution failed", { err, eventId });
+}
+})();
+return c.json({ accepted: true, eventId }, 202);
+},
+});const helpdeskWebhookRoute = registerApiRoute("/webhooks/helpdesk", {
+method: "POST",
+handler: async (c) => {
+const rawBody = await c.req.text();
+const authHeader = c.req.header("authorization");
+if (!process.env.HELPDESK_WEBHOOK_SECRET || authHeader !== Bearer ${process.env.HELPDESK_WEBHOOK_SECRET}) {
+return c.json({ error: "Unauthorized webhook" }, 401);
+}const payload = JSON.parse(rawBody);
+const mastra = c.get("mastra");
+void (async () => {
+try {
+const workflow = mastra.getWorkflow("returnTriageWorkflow");
+const run = await workflow.createRun();
+await run.start({
+inputData: {
+ticketId: String(payload.ticketId),
+storeName: payload.storeName || process.env.DEFAULT_STORE_NAME || "Store",
+policyUrl: payload.policyUrl || process.env.STORE_POLICY_URL!,
+customerEmail: payload.latestMessage,
+},
+});} catch (err) {
+mastra.getLogger().error("Helpdesk triage execution failed", { err });
+}
+})();
+return c.json({ accepted: true }, 202);
+},
+});const resumeTriageRoute = registerApiRoute("/api/triage/resume", {
+method: "POST",
+handler: async (c) => {
+const internalToken = c.req.header("x-internal-secret");
+if (!internalToken || internalToken !== process.env.INTERNAL_API_SECRET) {
+return c.json({ error: "Unauthorized" }, 401);
+}const { runId, reviewerId, finalDecision, reviewerNote } = await c.req.json();
+const mastra = c.get("mastra");
+const workflow = mastra.getWorkflow("returnTriageWorkflow");
+const run = await workflow.createRun({ runId });
+const resumed = await run.resume({
+step: "human-review-gate",
+resumeData: {
+reviewerId,
+finalDecision,
+reviewerNote,
+},
+});return c.json({ status: resumed.status, result: resumed.result });
+},
+});
+export const mastra = new Mastra({
+storage: new PostgresStore({
+id: "neon-storage",
+connectionString: process.env.DATABASE_URL!,
+max: 10,
+idleTimeoutMillis: 30000,
+connectionTimeoutMillis: 5000,
+}),agents: { policyAnalystAgent, brandResponderAgent },
+workflows: { returnTriageWorkflow },
+server: {
+port: Number(process.env.PORT) || 4111,
+host: "0.0.0.0",
+cors: {
+origin: process.env.VERCEL_FRONTEND_URL ? [process.env.VERCEL_FRONTEND_URL] : [],
+allowMethods: ["GET", "POST", "OPTIONS"],
+allowHeaders: ["Content-Type", "Authorization", "x-internal-secret"],
+},apiRoutes: [shopifyWebhookRoute, helpdeskWebhookRoute, resumeTriageRoute],
+},
+logger: new PinoLogger({
+name: "return-triage-railway",
+level: process.env.NODE_ENV === "production" ? "info" : "debug",
+}),
+observability: new Observability({
+configs: {
+default: {
+serviceName: "return-triage-railway",
+exporters: [new DefaultExporter()],
+},},
+}),
+});
