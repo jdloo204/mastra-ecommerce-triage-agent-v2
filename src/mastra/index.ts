@@ -87,7 +87,7 @@ const helpdeskWebhookRoute = registerApiRoute("/webhooks/helpdesk", {
   },
 });
 
-const resumeTriageRoute = registerApiRoute("/api/triage/resume", {
+const resumeTriageRoute = registerApiRoute("/custom/triage/resume", {
   method: "POST",
   handler: async (c) => {
     const internalToken = c.req.header("x-internal-secret");
